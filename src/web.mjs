@@ -39,6 +39,8 @@ import {
   unpackBrowserFonts,
 } from "./browser/fonts.mjs";
 import { installLazyAssets } from "./browser/lazy-assets.mjs";
+import { createAssetDownloader } from "./browser/asset-cache.mjs";
+import { reviseExportAssets } from "./browser/asset-revisions.mjs";
 import { requestedFontUpdates } from "./browser/font-downloads.mjs";
 import {
   convertWebArchiveText,
@@ -48,7 +50,7 @@ import {
 
 export const BROWSER_WODITOR_VERSION = "0.6.3.0";
 export const LEGACY_BROWSER_WODITOR_VERSION = "0.4.1.0";
-export const WEB_EXPORT_VERSION = "2026.11.23";
+export const WEB_EXPORT_VERSION = "2026.11.27";
 
 const RUNTIME_CHECKSUMS = new Map([
   [
@@ -302,7 +304,8 @@ export function lazyAssetLoaderSource({
     args.push(
       JSON.stringify({ namespace: "a", bufferData: "F", deleteBuffers: "Z" }),
     );
-  }
+  } else args.push("undefined");
+  args.push(createAssetDownloader.toString());
   return `(${installLazyAssets.toString()})(${args.join(", ")});\n`;
 }
 
@@ -854,6 +857,15 @@ export async function packageWolfGame({
       await mkdir(dirname(target), { recursive: true });
       if (content.sourcePath) await copyFile(content.sourcePath, target);
       else await writeFile(target, content);
+    }
+
+    if (kind === "native") {
+      const manifest = await reviseExportAssets(
+        separate ? staging : source,
+        staging,
+      );
+      data.bytes = manifest.bytes;
+      data.files = manifest.files.length;
     }
 
     if (kind === "prepared")

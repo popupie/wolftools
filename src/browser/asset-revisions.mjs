@@ -1,0 +1,84 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+
+import { assetPath } from "../files.mjs";
+import { BROWSER_AUDIO_EXTENSIONS, browserAudioMetadata } from "../audio.mjs";
+
+export async function reviseAssetManifest(
+  root,
+  outputDir,
+  manifest,
+  pending = new Map(),
+  { refreshAudio = false } = {},
+) {
+  let total = 0;
+  for (const file of manifest.files) {
+    const path = file.exportPath ?? file.path;
+    const update = pending.get(path);
+    const source =
+      update?.sourcePath ?? assetPath(file.exportPath ? outputDir : root, path);
+    const hash = createHash("sha256");
+    let size = 0;
+    let prefix = Buffer.alloc(0);
+    if (Buffer.isBuffer(update) || typeof update === "string") {
+      const bytes = Buffer.from(update);
+      size = bytes.length;
+      prefix = bytes.subarray(0, 3);
+      hash.update(bytes);
+    } else {
+      for await (const bytes of createReadStream(source)) {
+        if (prefix.length < 3)
+          prefix = Buffer.concat([
+            prefix,
+            bytes.subarray(0, 3 - prefix.length),
+          ]);
+        hash.update(bytes);
+        size += bytes.length;
+      }
+    }
+    const revision = hash.digest("hex");
+    if (
+      refreshAudio &&
+      revision !== file.sha256 &&
+      BROWSER_AUDIO_EXTENSIONS.test(file.path)
+    ) {
+      try {
+        file.audio = await browserAudioMetadata(source);
+      } catch (error) {
+        delete file.audio;
+        console.warn(
+          `${error.message} This file will use the existing asset loader if requested.`,
+        );
+      }
+    }
+    const hasBom =
+      prefix.length >= 2 &&
+      ((prefix[0] === 0xff && prefix[1] === 0xfe) ||
+        (prefix[0] === 0xfe && prefix[1] === 0xff) ||
+        (prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf));
+    if (hasBom) file.hasUnicodeBom = true;
+    else delete file.hasUnicodeBom;
+    file.bytes = size;
+    file.sha256 = revision;
+    total += size;
+  }
+  manifest.bytes = total;
+  return manifest;
+}
+
+export async function reviseExportAssets(root, outputDir, pending, options) {
+  const path = "asset_manifest.json";
+  const previous =
+    pending?.get(path) ?? (await readFile(assetPath(outputDir, path), "utf8"));
+  const manifest = JSON.parse(previous);
+  if (!Array.isArray(manifest.files))
+    throw new Error("The asset manifest has no files array.");
+  await reviseAssetManifest(root, outputDir, manifest, pending, options);
+  const next = `${JSON.stringify(manifest)}\n`;
+  if (next !== previous) {
+    if (pending) pending.set(path, next);
+    else await writeFile(assetPath(outputDir, path), next);
+  }
+  return manifest;
+}

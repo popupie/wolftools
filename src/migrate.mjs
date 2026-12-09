@@ -29,6 +29,7 @@ import {
   convertWebTextAssets,
   resolveWebTextOptions,
 } from "./browser/text.mjs";
+import { reviseExportAssets } from "./browser/asset-revisions.mjs";
 import { requestedFontUpdates } from "./browser/font-downloads.mjs";
 import {
   LEGACY_BROWSER_WODITOR_VERSION,
@@ -420,6 +421,7 @@ const migrations = [
   { version: "2026.11.19.1", prepare: lazyDirectoryUpdates },
   { version: "2026.11.19.2", prepare: fontEncodingUpdates },
   { version: "2026.11.23", prepare: textEncodingUpdates },
+  { version: "2026.11.27", prepare: lazyDirectoryUpdates },
 ];
 
 async function applyUpdates(outputDir, updates) {
@@ -624,6 +626,17 @@ async function migrateExportFiles(
     pending: updates,
   });
   for (const [path, content] of fontUpdates) updates.set(path, content);
+
+  if (metadata.data?.delivery === "files") {
+    const manifest = await reviseExportAssets(
+      usesSharedAssets(metadata) ? dirname(outputDir) : outputDir,
+      outputDir,
+      updates,
+      { refreshAudio: true },
+    );
+    metadata.data.bytes = manifest.bytes;
+    metadata.data.files = manifest.files.length;
+  }
 
   const migrated =
     comparison < 0 ||

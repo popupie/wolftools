@@ -4,6 +4,7 @@ export function installLazyAssets(
   createDeferredAudioLoader,
   exportVersion = 0,
   audioImports,
+  createDownloader,
 ) {
   const loaderScript = document.currentScript;
   if (!loaderScript?.src)
@@ -25,7 +26,7 @@ export function installLazyAssets(
   // before it can wrap Wasm imports, and preRun must be registered before run().
   Module.instantiateWasm = function (imports, receiveInstance) {
     (async () => {
-      const response = await fetch(manifestUrl.href);
+      const response = await fetch(manifestUrl.href, { cache: "no-cache" });
       if (!response.ok)
         throw new Error(
           `Could not load the WOLF asset manifest. HTTP ${response.status}`,
@@ -118,6 +119,13 @@ export function installLazyAssets(
       missing: [],
       pendingAudio: [],
       audioErrors: [],
+      asyncRequests: 0,
+      syncRequests: 0,
+      cacheHits: 0,
+      cacheErrors: [],
+      activeDownloads: 0,
+      peakDownloads: 0,
+      prefetched: 0,
     };
     window.WolfLazyAssetStats = stats;
     const reportedMissing = new Set();
@@ -126,17 +134,29 @@ export function installLazyAssets(
         .filter((file) => file.exportPath)
         .map((file) => [normalize(file.path), file.exportPath]),
     );
-    const assetUrl = (path) =>
-      new URL(
+    const revisions = new Map(
+      manifest.files.map((file) => [normalize(file.path), file.sha256]),
+    );
+    const assetUrl = (path) => {
+      const url = new URL(
         (exportedAssets.get(path) ?? path)
           .split("/")
           .map(encodeURIComponent)
           .join("/"),
         exportedAssets.has(path) ? exportRoot : gameRoot,
-      ).href;
+      );
+      const revision = revisions.get(path);
+      if (/^[a-f0-9]{64}$/u.test(revision ?? ""))
+        url.searchParams.set("wolftools-asset", revision);
+      return url.href;
+    };
     const cachedAssets = new Map(
       manifest.files
-        .filter((file) => file.hasUnicodeBom)
+        .filter(
+          (file) =>
+            file.hasUnicodeBom ||
+            (!file.audio && /\.(?:mp3|ogg|opus|wav)$/iu.test(file.path)),
+        )
         .map((file) => [normalize(file.path), undefined]),
     );
 
@@ -149,20 +169,158 @@ export function installLazyAssets(
         cachedAssets.set(relative, undefined);
     }
 
+    const requiredAssets = new Set(cachedAssets.keys());
+    const settings = Module.wolfAssetLoading ?? {};
+    function setting(name, fallback, maximum) {
+      const value = settings[name];
+      return Number.isSafeInteger(value) && value >= 0
+        ? Math.min(value, maximum)
+        : fallback;
+    }
+    const startupBytes = setting(
+      "startupBytes",
+      16 * 1024 * 1024,
+      64 * 1024 * 1024,
+    );
+    const memoryBytes = setting(
+      "memoryBytes",
+      32 * 1024 * 1024,
+      128 * 1024 * 1024,
+    );
+    const downloads = createDownloader?.(manifest.files, {
+      scope: exportRoot.href,
+      assetUrl,
+      concurrency: Math.max(1, setting("concurrency", 6, 16)),
+      cacheBytes: setting("cacheBytes", 256 * 1024 * 1024, 1024 * 1024 * 1024),
+      onNetwork() {
+        stats.asyncRequests++;
+      },
+      onCacheHit() {
+        stats.cacheHits++;
+      },
+      onCacheError(error) {
+        // Storage failures are diagnostic only; downloads and saves still work.
+        if (stats.cacheErrors.length < 10) stats.cacheErrors.push(error);
+      },
+      onActive(active) {
+        stats.activeDownloads = active;
+        stats.peakDownloads = Math.max(stats.peakDownloads, active);
+      },
+    });
+    const fetching = new Map();
+    if (downloads) {
+      Module.wolfAssetCache = { clear: () => downloads.clear() };
+      const originalRemove = window.removeGameDir;
+      if (typeof originalRemove === "function") {
+        window.removeGameDir = function () {
+          void downloads.clear();
+          return originalRemove.apply(this, arguments);
+        };
+      }
+    }
+    const recent = new Map();
+    let recentBytes = 0;
+
+    function rememberBytes(path, bytes) {
+      cachedAssets.set(path, bytes);
+      if (requiredAssets.has(path)) return;
+      recentBytes -= recent.get(path) ?? 0;
+      recent.delete(path);
+      recent.set(path, bytes.byteLength);
+      recentBytes += bytes.byteLength;
+      while (recentBytes > memoryBytes && recent.size) {
+        const [oldest, size] = recent.entries().next().value;
+        recent.delete(oldest);
+        recentBytes -= size;
+        cachedAssets.delete(oldest);
+      }
+    }
+
+    const image = /\.(?:png|jpe?g|bmp|gif|webp)$/iu;
+    const groups = new Map();
+    for (const file of manifest.files) {
+      const path = normalize(file.path);
+      if (
+        !image.test(path) ||
+        !Number.isSafeInteger(file.bytes) ||
+        file.bytes > 512 * 1024
+      )
+        continue;
+      const folder = path.slice(0, path.lastIndexOf("/"));
+      if (!groups.has(folder)) groups.set(folder, []);
+      groups.get(folder).push(path);
+    }
+    const attempted = new Set();
+    const hinted = new Set();
+    function prefetchRelated(path) {
+      if (!downloads || !image.test(path) || hinted.has(path)) return;
+      hinted.add(path);
+      const siblings = groups.get(path.slice(0, path.lastIndexOf("/"))) ?? [];
+      const index = siblings.indexOf(path);
+      if (index < 0) return;
+      let budget = 2 * 1024 * 1024;
+      const candidates = [];
+      for (
+        let distance = 1;
+        distance <= 8 && candidates.length < 8;
+        distance++
+      ) {
+        for (const sibling of [
+          siblings[index + distance],
+          siblings[index - distance],
+        ]) {
+          if (!sibling || attempted.has(sibling) || cachedAssets.has(sibling))
+            continue;
+          const size = assetSizes.get(sibling);
+          if (size > budget || candidates.length === 8) continue;
+          budget -= size;
+          attempted.add(sibling);
+          candidates.push(sibling);
+        }
+      }
+      // Give the engine's current synchronous read priority. Background results
+      // become usable after it next yields; never return unfinished file bytes.
+      if (candidates.length)
+        queueMicrotask(() => {
+          for (const sibling of candidates)
+            if (!cachedAssets.has(sibling)) void preloadAsset(sibling);
+        });
+    }
+
     async function preloadAsset(path) {
+      if (cachedAssets.get(path) instanceof Uint8Array) return;
+      if (fetching.has(path)) return fetching.get(path);
+      const promise = fetchAsset(path);
+      fetching.set(path, promise);
       try {
-        const response = await fetch(assetUrl(path));
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        cachedAssets.set(path, bytes);
-        loaded(path, bytes.byteLength);
+        await promise;
+      } finally {
+        fetching.delete(path);
+      }
+    }
+
+    async function fetchAsset(path) {
+      try {
+        let bytes;
+        if (downloads) bytes = await downloads.get(path);
+        else {
+          const response = await fetch(assetUrl(path));
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          bytes = new Uint8Array(await response.arrayBuffer());
+        }
+        if (!(cachedAssets.get(path) instanceof Uint8Array)) {
+          rememberBytes(path, bytes);
+          stats.prefetched++;
+          loaded(path, bytes.byteLength);
+        }
       } catch (cause) {
-        cachedAssets.set(
-          path,
-          new Error(`Could not load WOLF asset ${path}: ${cause.message}`, {
-            cause,
-          }),
-        );
+        if (requiredAssets.has(path))
+          cachedAssets.set(
+            path,
+            new Error(`Could not load WOLF asset ${path}: ${cause.message}`, {
+              cause,
+            }),
+          );
       }
     }
 
@@ -178,6 +336,7 @@ export function installLazyAssets(
       assetUrl,
       exportRoot: exportRoot.href,
       onLoad: loaded,
+      ...(downloads ? { fetchBytes: (path) => downloads.get(path, true) } : {}),
       onPending(path, pending) {
         if (pending) stats.pendingAudio.push(path);
         else stats.pendingAudio.splice(stats.pendingAudio.indexOf(path), 1);
@@ -196,6 +355,7 @@ export function installLazyAssets(
         return bytes;
       }
       const request = new XMLHttpRequest();
+      stats.syncRequests++;
       request.open("GET", assetUrl(relative), false);
       request.overrideMimeType("text/plain; charset=x-user-defined");
       request.send(null);
@@ -209,6 +369,8 @@ export function installLazyAssets(
         (character) => character.charCodeAt(0) & 255,
       );
       loaded(relative, bytes.byteLength);
+      rememberBytes(relative, bytes);
+      downloads?.remember(relative, bytes);
       return bytes;
     }
 
@@ -295,6 +457,7 @@ export function installLazyAssets(
         }
         return;
       }
+      if (!metadataOnly) prefetchRelated(relative);
       const info = FS.analyzePath(absolute, metadataOnly);
       if (info.exists) {
         if (!metadataOnly && pendingFiles.has(info.object))
@@ -331,12 +494,50 @@ export function installLazyAssets(
         args[0] = load(path, true) ?? path;
         return originalLstat.apply(FS, args);
       };
-      if (cachedAssets.size) {
+      const startup = new Set(requiredAssets);
+      let budget = Math.min(startupBytes, memoryBytes);
+      let startupSize = 0;
+      // These directories hold engine data, icons and UI images. Avoid bulk
+      // downloading art/audio libraries or individual large optional images.
+      for (const file of manifest.files) {
+        const path = normalize(file.path);
+        if (
+          startup.has(path) ||
+          audioFiles.has(path) ||
+          !Number.isSafeInteger(file.bytes) ||
+          file.bytes < 0 ||
+          !/^data\/(?:basicdata|systemfile)\//iu.test(path) ||
+          (image.test(path) && file.bytes > 2 * 1024 * 1024) ||
+          file.bytes > budget
+        )
+          continue;
+        budget -= file.bytes;
+        startupSize += file.bytes;
+        startup.add(path);
+      }
+      if (startup.size || downloads) {
         // Synchronous XHR on the main thread exposes a text response. Its BOM
         // detection can override x-user-defined, so fetch these assets as bytes.
         const dependency = "wolftools-startup-assets";
         addRunDependency(dependency);
-        return Promise.all(Array.from(cachedAssets.keys(), preloadAsset))
+        return (async () => {
+          // Warm only a small part of previously used, revision-matching data.
+          // This reads local cache entries, without fetching the game's library.
+          let warmBytes = Math.min(
+            Math.max(0, memoryBytes - startupSize),
+            8 * 1024 * 1024,
+          );
+          let warmCount = 0;
+          for (const path of (await downloads?.cachedPaths()) ?? []) {
+            const size = assetSizes.get(path);
+            if (startup.has(path) || audioFiles.has(path) || size > warmBytes)
+              continue;
+            warmBytes -= size;
+            startup.add(path);
+            if (++warmCount === 128) break;
+          }
+          await Promise.all(Array.from(startup, preloadAsset));
+        })()
           .then(() => {
             for (const path of preload) load(path);
             removeRunDependency(dependency);

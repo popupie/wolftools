@@ -287,7 +287,8 @@ Its runtime files are not included in this repository.
 
 ## Web export version
 
-- `2026.11.23`: Restores text content conversion for unpacking, web exports and migrations.
+- `2026.12.09.1`: Adds concurrent startup/image prefetching and a separate browser asset cache.
+- `2026.12.09`: Restores text content conversion for unpacking, web exports and migrations.
 - `2026.11.19.2`: Marks UTF-8 font lists with a BOM so Japanese font names are recognized.
 - `2026.11.19.1`: Fetches the asset manifest and startup preloads asynchronously, loads preloads concurrently.
 - `2026.11.19`: Adds a new font migration for fonts bundled inside standalone `Data.wolf` web ports and individual faces from `.ttc` and `.otc` collections.

@@ -375,9 +375,15 @@ export function createDeferredAudioLoader(Module, files, options) {
     record.state = "pending";
     options.onPending(record.path, true);
     try {
-      const response = await fetch(options.assetUrl(record.path));
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const bytes = await response.arrayBuffer();
+      let bytes;
+      if (options.fetchBytes) {
+        // decodeAudioData may detach its input; keep cached encoded bytes intact.
+        bytes = (await options.fetchBytes(record.path)).slice().buffer;
+      } else {
+        const response = await fetch(options.assetUrl(record.path));
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        bytes = await response.arrayBuffer();
+      }
       options.onLoad(record.path, bytes.byteLength);
       const Context =
         globalThis.OfflineAudioContext ?? globalThis.webkitOfflineAudioContext;
