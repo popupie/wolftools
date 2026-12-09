@@ -12,6 +12,20 @@ import {
 
 import { ARCHIVE_EXTENSIONS } from "./constants.mjs";
 
+export function assetPath(root, path) {
+  if (
+    typeof path !== "string" ||
+    !path ||
+    path.includes("\0") ||
+    isAbsolute(path) ||
+    path.includes("\\") ||
+    path.split("/").includes("..")
+  ) {
+    throw new Error(`Invalid asset manifest path: ${JSON.stringify(path)}`);
+  }
+  return join(root, path);
+}
+
 export async function exists(path) {
   try {
     await access(path);

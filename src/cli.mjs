@@ -5,6 +5,11 @@ import { PACK_MODES } from "./constants.mjs";
 import { formatInspection, inspectPath } from "./inspect.mjs";
 import { packWolf } from "./pack.mjs";
 import { unpackWolf, unpackWolfInPlace } from "./unpack.mjs";
+import { resolveWebTextOptions } from "./browser/text.mjs";
+import {
+  createBatchEncodingChooser,
+  formatEncodingChoice,
+} from "./encoding-choice.mjs";
 import {
   BROWSER_WODITOR_VERSION,
   WEB_EXPORT_VERSION,
@@ -21,6 +26,7 @@ const GLOBAL_OPTIONS = {
 };
 
 const OUTPUT_OPTION = { type: "string", short: "o" };
+const ENCODING_OPTION = { type: "string" };
 const COMMAND_OPTIONS = new Map([
   ["inspect", {}],
   [
@@ -31,10 +37,19 @@ const COMMAND_OPTIONS = new Map([
       runtime: { type: "string", short: "r" },
       "runtime-version": { type: "string" },
       migrate: { type: "boolean" },
+      "text-encoding": ENCODING_OPTION,
+      "text-source": ENCODING_OPTION,
     },
   ],
   ["serve", { port: { type: "string", short: "p" } }],
-  ["unpack", { out: OUTPUT_OPTION }],
+  [
+    "unpack",
+    {
+      out: OUTPUT_OPTION,
+      "text-encoding": ENCODING_OPTION,
+      "text-source": ENCODING_OPTION,
+    },
+  ],
   ["pack", { out: OUTPUT_OPTION, mode: { type: "string", short: "m" } }],
   ["modes", {}],
   ["help", {}],
@@ -45,10 +60,10 @@ export function helpText() {
 
 Usage
   wolftools inspect <input>
-  wolftools web <input> [--out <folder>] [--separate <true|false>] [--runtime-version <version>] [--runtime <zip>]
-  wolftools web <input> --migrate [--runtime-version <version|default>] [--runtime <zip>]
+  wolftools web <input> [--out <folder>] [--separate <true|false>] [--text-encoding <auto|preserve|cp932|utf8>] [--runtime-version <version>] [--runtime <zip>]
+  wolftools web <input> --migrate [--text-encoding <auto|preserve|cp932|utf8>] [--runtime-version <version|default>] [--runtime <zip>]
   wolftools serve <input> [--port <number>]
-  wolftools unpack <input> [--out <folder>]
+  wolftools unpack <input> [--out <folder>] [--text-encoding <auto|preserve|cp932|utf8>] [--text-source <auto|cp932|utf8>]
   wolftools pack <input> [--out <path>] [--mode <mode>]
   wolftools modes
   wolftools help
@@ -58,11 +73,14 @@ Options
   -h, --help                   Show this help.
   -v, --version                Show the wolftools version.
   -o, --out <path>             Set the output path for web, unpack, or pack.
+      --text-encoding          Choose .txt output encoding for unpack/web (default: auto).
+                               auto inspects common/map event readers and reports unresolved files.
+      --text-source            Choose the .txt source encoding for unpack/web (default: auto).
   -s, --separate <true|false>  Create a separate web export (default: true).
                                Use false to add web/ to the game and share Data/.
-  -r, --runtime <zip>           Use a local ZIP for the selected Browser Woditor version.
-      --runtime-version         Pin Browser Woditor for this export (tool default: ${BROWSER_WODITOR_VERSION}).
-                                Use default to clear the export's pin.
+  -r, --runtime <zip>          Use a local ZIP for the selected Browser Woditor version.
+      --runtime-version        Pin Browser Woditor for this export (tool default: ${BROWSER_WODITOR_VERSION}).
+                               Use default to clear the export's pin.
   -m, --mode <mode>            Choose a WOLF RPG Editor pack mode.
   -p, --port <number>          Choose the server port (default: 4177).
       --migrate                Update an existing web export in place.`;
@@ -91,11 +109,59 @@ async function askToExtractArchives({ archives }) {
   }
 }
 
+async function askEncodingChoice(choice, write) {
+  write(
+    `\n${formatEncodingChoice(choice)}` +
+      (choice.type === "output"
+        ? "1. Save as UTF-8\n2. Save as CP932\n3. Do nothing (default)\n" +
+          "4. Save as UTF-8 (apply to remaining files)\n" +
+          "5. Save as CP932 (apply to remaining files)\n"
+        : "1. Use UTF-8 version\n2. Use CP932 version\n3. Do nothing (default)\n" +
+          "4. Use UTF-8 version (apply to remaining files)\n" +
+          "5. Use CP932 version (apply to remaining files)\n") +
+      "6. Do nothing (apply to remaining files)\n",
+  );
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    write("Do nothing selected for this noninteractive run.\n");
+    return { encoding: "preserve" };
+  }
+  const prompt = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  const closed = new Promise((resolve) =>
+    prompt.once("close", () => resolve("")),
+  );
+  try {
+    while (true) {
+      const answer = (
+        await Promise.race([prompt.question("Select [1/2/3/4/5/6] "), closed])
+      ).trim();
+      if (answer === "") return { encoding: "preserve" };
+      if (/^[1-6]$/u.test(answer)) {
+        const selection = Number(answer);
+        const encoding = ["utf8", "cp932", "preserve"][(selection - 1) % 3];
+        return { encoding, applyToRemaining: selection > 3 };
+      }
+      write("Choose 1, 2, 3, 4, 5, or 6.\n");
+    }
+  } finally {
+    prompt.close();
+  }
+}
+
 function requireCount(command, positionals, count) {
   if (positionals.length !== count || positionals.includes("")) {
     const expected = count === 1 ? "an input path" : "no positional arguments";
     throw new Error(`${command} expects ${expected}.\n\n${helpText()}`);
   }
+}
+
+function textConversionSummary(conversion) {
+  return conversion
+    ? `\nConverted ${conversion.converted} text files ${conversion.encoding === "auto" ? "using event-reader settings" : `to ${conversion.encoding}`}. Skipped ${conversion.skipped} files.` +
+        (conversion.report ? `\nEncoding report: ${conversion.report}` : "")
+    : "";
 }
 
 function parseCommandArgs(args, commandOptions) {
@@ -125,6 +191,9 @@ export async function runCli(
   {
     confirmExtraction = askToExtractArchives,
     write = (message) => process.stdout.write(message),
+    chooseEncoding = createBatchEncodingChooser((choice) =>
+      askEncodingChoice(choice, write),
+    ),
   } = {},
 ) {
   const [first = "help", ...rest] = argv;
@@ -161,9 +230,13 @@ export async function runCli(
       runtime,
       separate: layout,
       migrate,
+      "text-encoding": textEncoding,
+      "text-source": textSource,
       "runtime-version": runtimeVersion,
     } = options;
     resolveRuntimeVersion(runtimeVersion);
+
+    resolveWebTextOptions({ textEncoding, textSource });
     if (migrate) {
       if (out !== undefined || layout !== undefined) {
         throw new Error(
@@ -174,14 +247,18 @@ export async function runCli(
         exportDir: input,
         runtimeVersion,
         runtimeZipPath: runtime,
+        chooseEncoding,
+        textEncoding,
+        textSource,
       });
       const version = `${result.version} (Browser Woditor ${result.runtimeVersion})`;
       const output = `Output: ${result.outputDir}`;
+      const converted = textConversionSummary(result.textConversion);
       if (!result.migrated)
         return `Web export is already at version ${version}. No files were changed.\n${output}`;
       if (result.previousVersion === result.version)
-        return `Updated web export ${result.fontsChanged ? "fonts and settings" : "runtime settings"} (Browser Woditor ${result.runtimeVersion}).\n${output}\n`;
-      return `Migrated web export from version ${result.previousVersion} to ${version}.\n${output}\n`;
+        return `Updated web export settings (Browser Woditor ${result.runtimeVersion}).${converted}\n${output}\n`;
+      return `Migrated web export from version ${result.previousVersion} to ${version}.${converted}\n${output}\n`;
     }
     if (layout !== undefined && layout !== "true" && layout !== "false") {
       throw new Error("--separate must be true or false.");
@@ -195,10 +272,14 @@ export async function runCli(
         const extracted = await unpackWolfInPlace({
           sourcePath: state.sourceDir,
           archivePaths: state.archives,
+          chooseEncoding,
+          textEncoding: "preserve",
         });
         write(
           `Extracted ${extracted.files} files and removed ${extracted.archives} archive${extracted.archives === 1 ? "" : "s"}.\n`,
         );
+        if (extracted.skippedArchives?.length)
+          return "Skipped web export because archive filename selection was skipped.";
       }
     }
     const result = await packageWolfGame({
@@ -207,8 +288,13 @@ export async function runCli(
       runtimeZipPath: runtime,
       runtimeVersion,
       separate,
+      chooseEncoding,
+      textEncoding,
+      textSource,
     });
-    return `Created web export for ${result.title}.\nOutput: ${result.outputDir}`;
+    if (result.cancelled)
+      return "Skipped web export because archive filename selection was skipped.";
+    return `Created web export for ${result.title}.${textConversionSummary(result.textConversion)}\nOutput: ${result.outputDir}`;
   }
   if (command === "serve") {
     const result = await serveWebExport({
@@ -221,8 +307,14 @@ export async function runCli(
     const result = await unpackWolf({
       sourcePath: input,
       outputDir: options.out,
+      textEncoding: options["text-encoding"],
+      textSource: options["text-source"],
+      chooseEncoding,
     });
-    return `Unpacked ${result.files} files.\nOutput: ${result.outputDir}`;
+    const archiveSummary = result.skippedArchives?.length
+      ? `\nSkipped ${result.skippedArchives.length} archives. Source archives were retained.`
+      : "";
+    return `Unpacked ${result.files} files.${textConversionSummary(result.textConversion)}${archiveSummary}\nOutput: ${result.outputDir}`;
   }
   if (command === "pack") {
     const result = await packWolf({

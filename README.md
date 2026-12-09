@@ -135,6 +135,22 @@ Existing browser saves remain accessible in the same browser profile at the same
 
 See update detail [here](#web-export-version)
 
+### Text file encoding
+
+`unpack`, `web`, and `web --migrate` support `--text-encoding auto` (the default),
+`preserve`, `cp932`, and `utf8`. Auto inspects common and map event commands for
+the encoding each `.txt` reader expects.
+
+Use an explicit target when the game's required encoding is known. For example,
+convert UTF-8 dialogue assets to CP932 while extracting a game:
+
+```sh
+wolftools unpack "/path/to/Data.wolf" --out "/path/to/Unpacked" --text-encoding cp932 --text-source utf8
+```
+
+`--text-source auto` detects source encodings and asks when both UTF-8 and CP932
+are valid interpretations. Use `--text-source utf8` or `cp932` for a known source.
+
 ### Choose a Browser Woditor version
 
 The default version is 0.6.3.0. Supported pins are 0.6.3.0, 0.6.2.0, and
@@ -271,6 +287,7 @@ Its runtime files are not included in this repository.
 
 ## Web export version
 
+- `2026.11.23`: Restores text content conversion for unpacking, web exports and migrations.
 - `2026.11.19.2`: Marks UTF-8 font lists with a BOM so Japanese font names are recognized.
 - `2026.11.19.1`: Fetches the asset manifest and startup preloads asynchronously, loads preloads concurrently.
 - `2026.11.19`: Adds a new font migration for fonts bundled inside standalone `Data.wolf` web ports and individual faces from `.ttc` and `.otc` collections.

@@ -10,7 +10,7 @@ import {
   rmdir,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { BROWSER_AUDIO_EXTENSIONS, browserAudioMetadata } from "./audio.mjs";
 import {
@@ -23,7 +23,12 @@ import {
   FONT_FILE,
   unpackBrowserFonts,
 } from "./browser/fonts.mjs";
-import { requireDirectory, requireFile } from "./files.mjs";
+import { assetPath, requireDirectory, requireFile } from "./files.mjs";
+import {
+  convertWebArchiveText,
+  convertWebTextAssets,
+  resolveWebTextOptions,
+} from "./browser/text.mjs";
 import { requestedFontUpdates } from "./browser/font-downloads.mjs";
 import {
   LEGACY_BROWSER_WODITOR_VERSION,
@@ -82,20 +87,6 @@ export function compareExportVersions(left, right) {
   return (
     Math.sign(leftDate - rightDate) || Math.sign(leftRevision - rightRevision)
   );
-}
-
-function assetPath(root, path) {
-  if (
-    typeof path !== "string" ||
-    !path ||
-    path.includes("\0") ||
-    isAbsolute(path) ||
-    path.includes("\\") ||
-    path.split("/").includes("..")
-  ) {
-    throw new Error(`Invalid asset manifest path: ${JSON.stringify(path)}`);
-  }
-  return join(root, path);
 }
 
 function usesSharedAssets(metadata) {
@@ -176,24 +167,127 @@ async function canvasFitUpdates(outputDir, _metadata, pending) {
     : new Map([["index.html", fittedIndex]]);
 }
 
-async function bootArchiveUpdates(outputDir, metadata, _pending, { workDir }) {
+async function bootArchiveUpdates(outputDir, metadata, pending, { workDir }) {
   const updates = new Map();
   if (metadata.data?.delivery !== "files") return updates;
 
   const root = usesSharedAssets(metadata) ? dirname(outputDir) : outputDir;
-  const manifest = await readJson(join(outputDir, "asset_manifest.json"));
+  const manifest = pending.has("asset_manifest.json")
+    ? JSON.parse(pending.get("asset_manifest.json"))
+    : await readJson(join(outputDir, "asset_manifest.json"));
   if (!Array.isArray(manifest?.files))
     throw new Error("The asset manifest has no files array.");
-  const assets = await findCheckedAssets(join(root, "Data"), manifest.files);
+  const assets = await findCheckedAssets(join(root, "Data"), manifest.files, {
+    exportRoot: outputDir,
+    updates: pending,
+  });
   if (!assets.length) return updates;
 
-  const previousArchive = join(outputDir, "Data.wolf");
+  const previousArchive =
+    pending.get("Data.wolf")?.sourcePath ?? join(outputDir, "Data.wolf");
   const existing = await details(previousArchive);
   if (!existing?.isFile())
     throw new Error("The browser startup archive must be a regular file.");
-  const archivePath = join(workDir, "Data.wolf");
+  const archivePath = join(
+    workDir,
+    pending.has("Data.wolf") ? "text-Data.wolf" : "Data.wolf",
+  );
   if (await writeBrowserBootArchive(archivePath, { assets, previousArchive })) {
     updates.set("Data.wolf", { sourcePath: archivePath });
+  }
+  return updates;
+}
+
+async function textEncodingUpdates(outputDir, metadata, pending, context) {
+  context.textEncodingChecked = true;
+  const updates = new Map();
+  const savedMode =
+    metadata.data?.textEncodingMode ??
+    (metadata.data?.textEncoding === "preserve" ? "preserve" : "auto");
+  const options = {
+    ...context.textOptions,
+    textEncoding:
+      context.textOptions.textEncoding === "auto" &&
+      !context.textOptions.redetect
+        ? savedMode
+        : context.textOptions.textEncoding,
+  };
+  if (metadata.data?.delivery === "archive") {
+    const converted = await convertWebArchiveText({
+      archivePath:
+        pending.get("Data.wolf")?.sourcePath ?? join(outputDir, "Data.wolf"),
+      sourceDir: outputDir,
+      workDir: join(context.workDir, "text-archive"),
+      chooseEncoding: context.chooseEncoding,
+      ...options,
+      reportRoot: outputDir,
+      resetChoices: context.textOptions.redetect,
+      saveReport: async (bytes) => {
+        const previous = await readFile(
+          join(outputDir, "text-encoding-report.json"),
+          "utf8",
+        ).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (bytes !== previous) updates.set("text-encoding-report.json", bytes);
+      },
+    });
+    context.textConversion = converted.textConversion;
+    if (converted.textConversion)
+      metadata.data.textEncoding = converted.textConversion.encoding;
+    if (options.textEncoding === "preserve")
+      metadata.data.textEncoding = "preserve";
+    if (converted.textConversion || options.textEncoding === "preserve")
+      metadata.data.textEncodingMode = options.textEncoding;
+    if (converted.convertedArchive)
+      updates.set("Data.wolf", { sourcePath: converted.convertedArchive });
+    return updates;
+  }
+  if (metadata.data?.delivery !== "files") return updates;
+  const manifestPath = "asset_manifest.json";
+  const manifest = pending.has(manifestPath)
+    ? JSON.parse(pending.get(manifestPath))
+    : await readJson(join(outputDir, manifestPath));
+  if (!Array.isArray(manifest?.files))
+    throw new Error("The asset manifest has no files array.");
+  const shared = usesSharedAssets(metadata);
+  const root = shared ? dirname(outputDir) : outputDir;
+  const conversion = await convertWebTextAssets({
+    sourceDir: root,
+    assetRoot: root,
+    outputDir,
+    manifest,
+    shared,
+    ...options,
+    resetChoices: context.textOptions.redetect,
+    chooseEncoding: context.chooseEncoding,
+    save: async (path, bytes) => {
+      updates.set(path, bytes);
+    },
+  });
+  context.textConversion = conversion;
+  if (conversion) metadata.data.textEncoding = conversion.encoding;
+  if (options.textEncoding === "preserve")
+    metadata.data.textEncoding = "preserve";
+  if (conversion || options.textEncoding === "preserve")
+    metadata.data.textEncodingMode = options.textEncoding;
+  if (conversion?.converted) {
+    metadata.data.bytes = manifest.bytes;
+    updates.set(manifestPath, `${JSON.stringify(manifest)}\n`);
+    const combined = new Map([...pending, ...updates]);
+    for (const [path, content] of await bootArchiveUpdates(
+      outputDir,
+      metadata,
+      combined,
+      context,
+    ))
+      updates.set(path, content);
+  }
+  if (context.refreshTextLoader || conversion?.converted) {
+    const index =
+      pending.get("index.html") ??
+      (await readFile(join(outputDir, "index.html"), "utf8"));
+    updateAssetLoader(updates, index, metadata, context.runtimeVersion);
   }
   return updates;
 }
@@ -325,13 +419,13 @@ const migrations = [
   { version: "2026.11.19", prepare: bundledFontRegistrationUpdates },
   { version: "2026.11.19.1", prepare: lazyDirectoryUpdates },
   { version: "2026.11.19.2", prepare: fontEncodingUpdates },
+  { version: "2026.11.23", prepare: textEncodingUpdates },
 ];
 
 async function applyUpdates(outputDir, updates) {
   const originals = new Map();
   for (const path of updates.keys()) {
-    const parent = dirname(path);
-    if (parent !== ".") {
+    for (let parent = dirname(path); parent !== "."; parent = dirname(parent)) {
       const info = await details(join(outputDir, parent));
       if (info && (!info.isDirectory() || info.isSymbolicLink())) {
         throw new Error(
@@ -401,7 +495,11 @@ export async function migrateWebExport({
   exportDir,
   runtimeVersion,
   runtimeZipPath,
+  chooseEncoding,
+  textEncoding,
+  textSource,
 }) {
+  const textOptions = resolveWebTextOptions({ textEncoding, textSource });
   const root = await requireDirectory(
     exportDir,
     "Existing web export or combined game folder",
@@ -429,10 +527,14 @@ export async function migrateWebExport({
       runtimeVersion,
       runtimeZipPath,
       lock,
+      chooseEncoding,
+      { ...textOptions, redetect: textEncoding === "auto" },
     );
   } finally {
     await rm(join(lock, "Data.wolf"), { force: true });
     await rm(join(lock, "fonts"), { recursive: true, force: true });
+    await rm(join(lock, "text-Data.wolf"), { force: true });
+    await rm(join(lock, "text-archive"), { recursive: true, force: true });
     await rmdir(lock);
   }
 }
@@ -442,8 +544,11 @@ async function migrateExportFiles(
   requestedVersion,
   runtimeZipPath,
   workDir,
+  chooseEncoding,
+  textOptions,
 ) {
   const metadata = await readJson(join(outputDir, "browser-game.json"));
+  const originalMetadata = JSON.stringify(metadata);
   if (metadata?.engine !== "wolf-rpg")
     throw new Error("This is not a wolftools WOLF web export.");
   const previousVersion = Object.hasOwn(metadata, "exportVersion")
@@ -467,16 +572,36 @@ async function migrateExportFiles(
     (legacy && compareExportVersions(previousVersion, "2026.11.17.2") < 0);
 
   const updates = new Map();
+  const context = {
+    workDir,
+    runtimeVersion,
+    chooseEncoding,
+    textOptions,
+    refreshTextLoader:
+      compareExportVersions(previousVersion, "2026.11.19.1") < 0,
+  };
   for (const { version, prepare } of migrations) {
     if (
       compareExportVersions(version, previousVersion) <= 0 ||
       compareExportVersions(version, WEB_EXPORT_VERSION) > 0
     )
       continue;
-    for (const [path, content] of await prepare(outputDir, metadata, updates, {
-      workDir,
-      runtimeVersion,
-    }))
+    for (const [path, content] of await prepare(
+      outputDir,
+      metadata,
+      updates,
+      context,
+    ))
+      updates.set(path, content);
+  }
+
+  if (!context.textEncodingChecked) {
+    for (const [path, content] of await textEncodingUpdates(
+      outputDir,
+      metadata,
+      updates,
+      context,
+    ))
       updates.set(path, content);
   }
 
@@ -504,7 +629,8 @@ async function migrateExportFiles(
     comparison < 0 ||
     runtimeChanged ||
     runtimePin !== metadata.runtimePin ||
-    fontUpdates.size > 0;
+    updates.size > 0 ||
+    JSON.stringify(metadata) !== originalMetadata;
   if (migrated) {
     metadata.exportVersion = WEB_EXPORT_VERSION;
     metadata.runtime = runtime;
@@ -522,5 +648,8 @@ async function migrateExportFiles(
     migrated,
     fontsChanged: fontUpdates.size > 0,
     files: [...updates.keys()],
+    ...(context.textConversion
+      ? { textConversion: context.textConversion }
+      : {}),
   };
 }

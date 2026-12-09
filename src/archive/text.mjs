@@ -18,6 +18,24 @@ function decodeWindows1252(bytes) {
   );
 }
 
+export function resolveNameEncoding(encoding = "auto") {
+  const aliases = new Map([
+    ["auto", "auto"],
+    ["cp932", "cp932"],
+    ["932", "cp932"],
+    ["shift_jis", "cp932"],
+    ["shift-jis", "cp932"],
+    ["windows-31j", "cp932"],
+    ["utf8", "utf8"],
+    ["utf-8", "utf8"],
+    ["65001", "utf8"],
+  ]);
+  const selected =
+    typeof encoding === "string" && aliases.get(encoding.toLowerCase());
+  if (!selected) throw new Error("Encoding must be auto, cp932, or utf8.");
+  return selected;
+}
+
 export function nameDecoder(codePage = 932) {
   // Older archives can omit the code page; retain their CP932 default.
   const decoder = nameDecoders.get(codePage || 932);
@@ -65,8 +83,12 @@ export function decodeShiftJis(bytes) {
   return decoder.decode(bytes);
 }
 
-export function encodeName(value) {
-  const original = encodeShiftJis(value);
+export function encodeName(value, encoding = "cp932") {
+  const selected = resolveNameEncoding(encoding);
+  if (selected === "auto")
+    throw new Error("Select cp932 or utf8 to encode a file name.");
+  const original =
+    selected === "utf8" ? Buffer.from(value, "utf8") : encodeShiftJis(value);
   const terminatedLength = original.length + 1;
   const packs = Math.ceil(terminatedLength / 4);
   const output = Buffer.alloc(4 + packs * 8);

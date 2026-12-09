@@ -14,6 +14,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { packDx8NoKeyArchive, unpackDx8Archive } from "../archive/dx8.mjs";
 import { decodeShiftJis, encodeShiftJis } from "../archive/text.mjs";
+import { assetPath } from "../files.mjs";
 
 const fileCheck = Buffer.from("<<GET_FILE_EXIST>>");
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -92,7 +93,11 @@ async function checkedAsset(dataDir, path, directories) {
   };
 }
 
-export async function findCheckedAssets(dataDir, files) {
+export async function findCheckedAssets(
+  dataDir,
+  files,
+  { exportRoot, updates } = {},
+) {
   const candidates = files
     .map((file) => dataPath(file?.path))
     .filter(
@@ -138,6 +143,25 @@ export async function findCheckedAssets(dataDir, files) {
       assets.set(asset.path, asset);
     }
   }
+  const exported = new Map(
+    files
+      .filter((file) => file.exportPath && dataPath(file.path))
+      .map((file) => [pathKey(dataPath(file.path)), file.exportPath]),
+  );
+  const pending = new Map(
+    [...(updates ?? [])].map(([path, content]) => [pathKey(path), content]),
+  );
+  for (const asset of assets.values()) {
+    if (asset.directory) continue;
+    const override = exported.get(pathKey(asset.path));
+    const content = pending.get(pathKey(override ?? `Data/${asset.path}`));
+    if (Buffer.isBuffer(content)) {
+      asset.bytes = content;
+    } else if (override && exportRoot) {
+      asset.source = assetPath(exportRoot, override);
+      asset.replace = true;
+    }
+  }
   return [...assets.values()];
 }
 
@@ -161,12 +185,13 @@ export async function writeBrowserBootArchive(
       const existing = await lstat(destination).catch((error) => {
         if (error.code !== "ENOENT") throw error;
       });
-      if (existing) continue;
+      if (existing && !asset.bytes && !asset.replace) continue;
       if (asset.directory) {
         await mkdir(destination, { recursive: true });
       } else {
         await mkdir(dirname(destination), { recursive: true });
-        await copyFile(asset.source, destination);
+        if (asset.bytes) await writeFile(destination, asset.bytes);
+        else await copyFile(asset.source, destination);
       }
       added++;
     }

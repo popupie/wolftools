@@ -23,7 +23,12 @@ import {
   scanDirectory,
 } from "./common.mjs";
 import { decodeLz } from "./lz.mjs";
-import { decodeName, encodeName, nameDecoder } from "./text.mjs";
+import {
+  decodeName,
+  encodeName,
+  nameDecoder,
+  resolveNameEncoding,
+} from "./text.mjs";
 import {
   createModernCryptContext,
   cryptModernHeader,
@@ -532,7 +537,7 @@ export async function unpackDx8Archive(archivePath, outputDir, options = {}) {
 
 export const unpackDx8NoKeyArchive = unpackDx8Archive;
 
-function createTables(root) {
+function createTables(root, encoding) {
   const directories = flattenDirectories(root);
   directories.forEach((directory, index) => {
     directory.directoryOffset = index * DIRECTORY_SIZE;
@@ -547,12 +552,12 @@ function createTables(root) {
     nextFileHeader += directory.entries.length * FILE_HEADER_SIZE;
   }
 
-  const nameParts = [encodeName("")];
+  const nameParts = [encodeName("", encoding)];
   let nameSize = nameParts[0].length;
   for (const directory of directories) {
     for (const entry of directory.entries) {
       entry.nameAddress = nameSize;
-      const bytes = encodeName(entry.name);
+      const bytes = encodeName(entry.name, encoding);
       nameParts.push(bytes);
       nameSize += bytes.length;
     }
@@ -601,11 +606,14 @@ function createTables(root) {
   return { nameTable, fileTable, directoryTable };
 }
 
-function entryKey(mode, file) {
-  const parts = [mode.key, normalizedNameBytes(encodeName(file.name), 0)];
+function entryKey(mode, file, encoding) {
+  const parts = [
+    mode.key,
+    normalizedNameBytes(encodeName(file.name, encoding), 0),
+  ];
   let directory = file.parent;
   while (directory?.parent) {
-    parts.push(normalizedNameBytes(encodeName(directory.name), 0));
+    parts.push(normalizedNameBytes(encodeName(directory.name, encoding), 0));
     directory = directory.parent;
   }
   return createDx8Key(Buffer.concat(parts).subarray(0, MAX_FILE_KEY_STRING));
@@ -641,7 +649,15 @@ async function applyModernOuterCrypt(archivePath, headerBytes, modern) {
   }
 }
 
-export async function packDx8Archive(sourceDir, archivePath, mode) {
+export async function packDx8Archive(
+  sourceDir,
+  archivePath,
+  mode,
+  { encoding = "cp932" } = {},
+) {
+  encoding = resolveNameEncoding(encoding);
+  if (encoding === "auto")
+    throw new Error("Select cp932 or utf8 for archive packing.");
   if (mode && mode.archiveVersion !== 8) {
     throw new Error(`DX8 packing is not available for ${mode.label}.`);
   }
@@ -653,7 +669,7 @@ export async function packDx8Archive(sourceDir, archivePath, mode) {
     dataSize += align4(file.size);
   }
 
-  const { nameTable, fileTable, directoryTable } = createTables(root);
+  const { nameTable, fileTable, directoryTable } = createTables(root, encoding);
   const tables = Buffer.concat([nameTable, fileTable, directoryTable]);
   if (mode?.algorithm === "wolf" && dataSize + tables.length < 0x400) {
     dataSize = 0x400 - tables.length;
@@ -666,7 +682,7 @@ export async function packDx8Archive(sourceDir, archivePath, mode) {
   writeU64(header, HEADER_SIZE + dataSize, 16);
   writeU64(header, nameTable.length, 24);
   writeU64(header, nameTable.length + fileTable.length, 32);
-  header.writeUInt32LE(932, 40);
+  header.writeUInt32LE(encoding === "utf8" ? 65001 : 932, 40);
   const cryptVersion = mode?.cryptVersion || 0;
   header.writeUInt32LE(
     (cryptVersion << 16) | NO_HEAD_PRESS | (mode ? 0 : NO_KEY),
@@ -701,7 +717,7 @@ export async function packDx8Archive(sourceDir, archivePath, mode) {
             throw new Error(`File changed while it was packed: ${file.path}`);
           const fileCipher =
             mode?.algorithm === "dx8"
-              ? createCipher(mode, entryKey(mode, file))
+              ? createCipher(mode, entryKey(mode, file, encoding))
               : tableCipher;
           const encrypted = xorCipher(bytes, fileCipher, file.size + offset);
           await archive.write(
@@ -746,6 +762,6 @@ export async function packDx8Archive(sourceDir, archivePath, mode) {
   };
 }
 
-export async function packDx8NoKeyArchive(sourceDir, archivePath) {
-  return packDx8Archive(sourceDir, archivePath);
+export async function packDx8NoKeyArchive(sourceDir, archivePath, options) {
+  return packDx8Archive(sourceDir, archivePath, undefined, options);
 }

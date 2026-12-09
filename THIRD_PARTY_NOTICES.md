@@ -11,7 +11,10 @@ https://github.com/Sinflower/UberWolf
 Legacy DX3/DX4 format compatibility also references the DXArchive definitions in WolfDec:
 https://github.com/Sinflower/WolfDec
 
-Copyright (c) 2023 Sinflower
+Event format inspection also references WolfTL by Sinflower (MIT):
+https://github.com/Sinflower/WolfTL
+
+Copyright (c) 2023, 2024 Sinflower
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

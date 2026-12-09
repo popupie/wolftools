@@ -40,10 +40,15 @@ import {
 } from "./browser/fonts.mjs";
 import { installLazyAssets } from "./browser/lazy-assets.mjs";
 import { requestedFontUpdates } from "./browser/font-downloads.mjs";
+import {
+  convertWebArchiveText,
+  convertWebTextAssets,
+  resolveWebTextOptions,
+} from "./browser/text.mjs";
 
 export const BROWSER_WODITOR_VERSION = "0.6.3.0";
 export const LEGACY_BROWSER_WODITOR_VERSION = "0.4.1.0";
-export const WEB_EXPORT_VERSION = "2026.11.19.2";
+export const WEB_EXPORT_VERSION = "2026.11.23";
 
 const RUNTIME_CHECKSUMS = new Map([
   [
@@ -507,7 +512,12 @@ async function containsArchives(root, files) {
   return (await findArchives(root, files)).length > 0;
 }
 
-async function createLooseBrowserData(sourceDir, outputDir, runtimeVersion) {
+async function createLooseBrowserData(
+  sourceDir,
+  outputDir,
+  runtimeVersion,
+  chooseEncoding,
+) {
   const workRoot = await mkdtemp(join(tmpdir(), "wolftools web "));
   const unpackedGame = join(workRoot, "game");
   try {
@@ -515,7 +525,14 @@ async function createLooseBrowserData(sourceDir, outputDir, runtimeVersion) {
     const hasArchives = await containsArchives(sourceDir, sourceFiles);
     if (hasArchives) {
       process.stdout.write("Unpacking source archives...\n");
-      await unpackWolf({ sourcePath: sourceDir, outputDir: unpackedGame });
+      const unpacked = await unpackWolf({
+        sourcePath: sourceDir,
+        outputDir: unpackedGame,
+        chooseEncoding,
+        textEncoding: "preserve", // Check the browser copy after extraction.
+      });
+      if (unpacked.skippedArchives?.length)
+        return { cancelled: true, skippedArchives: unpacked.skippedArchives };
     }
     const dataDir = join(hasArchives ? unpackedGame : sourceDir, "Data");
     await requireDirectory(dataDir, "Unpacked Data folder");
@@ -659,7 +676,11 @@ export async function packageWolfGame({
   runtimeUrl,
   runtimeSha256,
   separate = true,
+  chooseEncoding,
+  textEncoding = "auto",
+  textSource,
 }) {
+  const textOptions = resolveWebTextOptions({ textEncoding, textSource });
   if (typeof separate !== "boolean")
     throw new Error("separate must be true or false.");
   const runtimeVersion = resolveRuntimeVersion(requestedVersion);
@@ -695,6 +716,9 @@ export async function packageWolfGame({
     runtimeUrl,
     runtimeSha256,
   });
+  let textConversion;
+  let savedTextEncoding =
+    textOptions.textEncoding === "preserve" ? "preserve" : undefined;
   try {
     await mkdir(staging, { recursive: true });
     process.stdout.write("Preparing Browser Woditor runtime...\n");
@@ -709,10 +733,33 @@ export async function packageWolfGame({
     const packedFontDir = join(staging, `.fonts-${randomUUID()}`);
     if (kind === "native") {
       const manifest = separate
-        ? await createLooseBrowserData(source, staging, runtimeVersion)
+        ? await createLooseBrowserData(
+            source,
+            staging,
+            runtimeVersion,
+            chooseEncoding,
+          )
         : await createSharedBrowserData(source, staging, runtimeVersion);
+      if (manifest.cancelled) {
+        await rm(staging, { recursive: true, force: true });
+        return manifest;
+      }
       const assetRoot = separate ? staging : source;
       fontDataDir = join(assetRoot, "Data");
+      textConversion = await convertWebTextAssets({
+        sourceDir: source,
+        assetRoot,
+        outputDir: staging,
+        manifest,
+        shared: !separate,
+        ...textOptions,
+        chooseEncoding,
+      });
+      savedTextEncoding = textConversion?.encoding ?? savedTextEncoding;
+      await writeFile(
+        join(staging, "asset_manifest.json"),
+        `${JSON.stringify(manifest)}\n`,
+      );
       fontFiles = manifest.files
         .map((entry) => entry.path)
         .filter((path) => path.startsWith("Data/") && FONT_FILE.test(path))
@@ -720,6 +767,7 @@ export async function packageWolfGame({
       const assets = await findCheckedAssets(
         join(assetRoot, "Data"),
         manifest.files,
+        { exportRoot: staging },
       );
       process.stdout.write("Creating the browser startup archive...\n");
       const bootArchive = join(staging, "Data.wolf");
@@ -735,16 +783,52 @@ export async function packageWolfGame({
         bootArchive: "Data.wolf",
         files: manifest.files.length,
         bytes: manifest.bytes,
+        ...(savedTextEncoding
+          ? {
+              textEncoding: savedTextEncoding,
+              textEncodingMode: textOptions.textEncoding,
+            }
+          : {}),
         ...(!separate ? { assetBase: "../", shared: true } : {}),
       };
     } else {
       process.stdout.write("Copying creator export...\n");
       await copyGameFiles(source, staging, { includeArchive: true });
+      const textDir = join(staging, ".text-archive");
+      const converted = await convertWebArchiveText({
+        archivePath: join(source, "Data.wolf"),
+        sourceDir: source,
+        workDir: textDir,
+        chooseEncoding,
+        ...textOptions,
+        saveReport: async (bytes) => {
+          await writeFile(join(staging, "text-encoding-report.json"), bytes);
+        },
+        reportRoot: staging,
+      });
+      if (converted.cancelled) {
+        await rm(staging, { recursive: true, force: true });
+        return converted;
+      }
+      textConversion = converted.textConversion;
+      savedTextEncoding = textConversion?.encoding ?? savedTextEncoding;
+      if (converted.convertedArchive)
+        await copyFile(converted.convertedArchive, join(staging, "Data.wolf"));
+      await rm(textDir, { recursive: true, force: true });
       fontFiles = await unpackBrowserFonts(
         join(staging, "Data.wolf"),
         packedFontDir,
       );
-      data = { delivery: "archive", file: "Data.wolf" };
+      data = {
+        delivery: "archive",
+        file: "Data.wolf",
+        ...(savedTextEncoding
+          ? {
+              textEncoding: savedTextEncoding,
+              textEncodingMode: textOptions.textEncoding,
+            }
+          : {}),
+      };
     }
 
     for (const [path, content] of await browserFontUpdates(
@@ -839,5 +923,6 @@ export async function packageWolfGame({
     sourceKind: kind,
     separate,
     serveRoot: separate ? destination : source,
+    ...(textConversion ? { textConversion } : {}),
   };
 }
