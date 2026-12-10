@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 
-import { listFiles } from "../files.mjs";
+import { assetPath, listFiles } from "../files.mjs";
 import { unpackArchive } from "../unpack.mjs";
 import {
   extractFontFace,
@@ -62,6 +62,66 @@ export function fontNames(bytes) {
 
 function absent(error) {
   if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+}
+
+// A downloaded font can satisfy FontList.ini while an older manifest still
+// points at its missing game-side file. Keep that virtual path and serve the
+// registered browser copy through the manifest's exportPath override.
+export async function browserFontAssetPath(
+  outputDir,
+  file,
+  pending = new Map(),
+) {
+  let list =
+    pending.get(fontListPath) ??
+    (await readFile(join(outputDir, fontListPath)).catch(absent));
+  if (list?.sourcePath) list = await readFile(list.sourcePath);
+  if (list === undefined) return;
+  let content;
+  try {
+    content = typeof list === "string" ? list : utf8.decode(list);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    content = new TextDecoder("shift_jis", { fatal: true }).decode(list);
+  }
+  const paths = new Set();
+  for (const line of content.replace(/^\uFEFF/u, "").split(/\r?\n/u)) {
+    if (/^\s*[;#]/u.test(line)) continue;
+    const delimiter = line.indexOf("=");
+    if (delimiter < 1) continue;
+    const path = line.slice(0, delimiter).trim().replaceAll("\\", "/");
+    if (FONT_FILE.test(path)) paths.add(path);
+  }
+  const key = (value) => value.normalize("NFC").toLowerCase();
+  const extension = extname(file.path);
+  const filename = key(basename(file.path));
+  const name = key(basename(file.path, extension));
+  const matches = new Map();
+  for (const path of paths) {
+    if (key(extname(path)) !== key(extension)) continue;
+    let source;
+    try {
+      source = assetPath(outputDir, path);
+    } catch {
+      continue;
+    }
+    const update = pending.get(path);
+    const bytes =
+      Buffer.isBuffer(update) || typeof update === "string"
+        ? Buffer.from(update)
+        : await readFile(update?.sourcePath ?? source).catch(absent);
+    if (!bytes?.length) continue;
+    const names = fontNames(bytes);
+    if (!names.length) continue;
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const matchesAsset = file.sha256
+      ? sha256 === file.sha256
+      : key(basename(path)) === filename ||
+        names.some((value) => key(value) === name);
+    if (matchesAsset) matches.set(sha256, path);
+  }
+  // Identical copies are interchangeable; distinct matching faces are not.
+  if (matches.size === 1) return matches.values().next().value;
 }
 
 function fontListWithBom(content) {

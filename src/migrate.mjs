@@ -422,6 +422,7 @@ const migrations = [
   { version: "2026.11.19.2", prepare: fontEncodingUpdates },
   { version: "2026.12.09", prepare: textEncodingUpdates },
   { version: "2026.12.09.1", prepare: lazyDirectoryUpdates },
+  { version: "2026.12.10", prepare: lazyDirectoryUpdates },
 ];
 
 async function applyUpdates(outputDir, updates) {

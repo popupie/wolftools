@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 
 import { assetPath } from "../files.mjs";
 import { BROWSER_AUDIO_EXTENSIONS, browserAudioMetadata } from "../audio.mjs";
+import { browserFontAssetPath, FONT_FILE } from "./fonts.mjs";
 
 export async function reviseAssetManifest(
   root,
@@ -14,10 +15,27 @@ export async function reviseAssetManifest(
 ) {
   let total = 0;
   for (const file of manifest.files) {
-    const path = file.exportPath ?? file.path;
-    const update = pending.get(path);
-    const source =
+    let path = file.exportPath ?? file.path;
+    let update = pending.get(path);
+    let source =
       update?.sourcePath ?? assetPath(file.exportPath ? outputDir : root, path);
+    if (update === undefined && FONT_FILE.test(file.path)) {
+      const exists = await stat(source).catch((error) => {
+        if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      });
+      if (!exists) {
+        const replacement = await browserFontAssetPath(
+          outputDir,
+          file,
+          pending,
+        );
+        if (replacement) {
+          file.exportPath = path = replacement;
+          update = pending.get(path);
+          source = update?.sourcePath ?? assetPath(outputDir, path);
+        }
+      }
+    }
     const hash = createHash("sha256");
     let size = 0;
     let prefix = Buffer.alloc(0);
