@@ -287,6 +287,7 @@ Its runtime files are not included in this repository.
 
 ## Web export version
 
+- `2026.12.10.1`: Keeps unavailable custom fonts from aborting migration.
 - `2026.12.10`: Repairs missing font asset paths.
 - `2026.12.09.1`: Adds concurrent startup/image prefetching and a separate browser asset cache.
 - `2026.12.09`: Restores text content conversion for unpacking, web exports and migrations.

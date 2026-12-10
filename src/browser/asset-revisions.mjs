@@ -11,9 +11,10 @@ export async function reviseAssetManifest(
   outputDir,
   manifest,
   pending = new Map(),
-  { refreshAudio = false } = {},
+  { refreshAudio = false, skipMissingFonts = false } = {},
 ) {
   let total = 0;
+  const missingFonts = new Set();
   for (const file of manifest.files) {
     let path = file.exportPath ?? file.path;
     let update = pending.get(path);
@@ -33,6 +34,12 @@ export async function reviseAssetManifest(
           file.exportPath = path = replacement;
           update = pending.get(path);
           source = update?.sourcePath ?? assetPath(outputDir, path);
+        } else if (
+          skipMissingFonts &&
+          !/^(?:DefaultFont|DefaultSubFont)\.ttf$/iu.test(file.path)
+        ) {
+          missingFonts.add(file.path);
+          continue;
         }
       }
     }
@@ -80,6 +87,15 @@ export async function reviseAssetManifest(
     file.bytes = size;
     file.sha256 = revision;
     total += size;
+  }
+  if (missingFonts.size) {
+    manifest.files = manifest.files.filter(
+      (file) => !missingFonts.has(file.path),
+    );
+    if (Array.isArray(manifest.preload))
+      manifest.preload = manifest.preload.filter(
+        (path) => !missingFonts.has(path),
+      );
   }
   manifest.bytes = total;
   return manifest;

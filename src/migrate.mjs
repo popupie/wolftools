@@ -423,6 +423,7 @@ const migrations = [
   { version: "2026.12.09", prepare: textEncodingUpdates },
   { version: "2026.12.09.1", prepare: lazyDirectoryUpdates },
   { version: "2026.12.10", prepare: lazyDirectoryUpdates },
+  { version: "2026.12.10.1", prepare: lazyDirectoryUpdates },
 ];
 
 async function applyUpdates(outputDir, updates) {
@@ -633,7 +634,7 @@ async function migrateExportFiles(
       usesSharedAssets(metadata) ? dirname(outputDir) : outputDir,
       outputDir,
       updates,
-      { refreshAudio: true },
+      { refreshAudio: true, skipMissingFonts: true },
     );
     metadata.data.bytes = manifest.bytes;
     metadata.data.files = manifest.files.length;
