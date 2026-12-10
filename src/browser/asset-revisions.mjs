@@ -2,9 +2,45 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 
-import { assetPath } from "../files.mjs";
+import { assetPath, createAssetPathResolver } from "../files.mjs";
 import { BROWSER_AUDIO_EXTENSIONS, browserAudioMetadata } from "../audio.mjs";
 import { browserFontAssetPath, FONT_FILE } from "./fonts.mjs";
+
+export async function repairExportAssetPaths(root, outputDir, pending) {
+  const manifestPath = "asset_manifest.json";
+  const previous =
+    pending.get(manifestPath) ??
+    (await readFile(assetPath(outputDir, manifestPath), "utf8"));
+  let manifest;
+  try {
+    manifest = JSON.parse(previous);
+  } catch {
+    throw new Error(`Invalid JSON: ${assetPath(outputDir, manifestPath)}`);
+  }
+  if (!Array.isArray(manifest.files))
+    throw new Error("The asset manifest has no files array.");
+  const resolveGame = createAssetPathResolver(root);
+  const resolveExport =
+    root === outputDir ? resolveGame : createAssetPathResolver(outputDir);
+  const renamed = new Map();
+  let changed = false;
+  for (const file of manifest.files) {
+    const field = file.exportPath ? "exportPath" : "path";
+    const path = file[field];
+    const stored = await (file.exportPath ? resolveExport : resolveGame)(path);
+    if (stored === path) continue;
+    file[field] = stored;
+    if (field === "path") renamed.set(path, stored);
+    changed = true;
+  }
+  if (changed) {
+    if (Array.isArray(manifest.preload))
+      manifest.preload = manifest.preload.map(
+        (path) => renamed.get(path) ?? path,
+      );
+    pending.set(manifestPath, `${JSON.stringify(manifest)}\n`);
+  }
+}
 
 export async function reviseAssetManifest(
   root,

@@ -77,6 +77,36 @@ export async function listFiles(
   return files;
 }
 
+export function createAssetPathResolver(root) {
+  let index;
+  const key = (path) => path.normalize("NFC").toLowerCase();
+  return async (path) => {
+    const requested = relative(root, assetPath(root, path))
+      .split(sep)
+      .join("/");
+    index ??= listFiles(root).then((files) => {
+      const exact = new Set();
+      const variants = new Map();
+      for (const file of files) {
+        const stored = relative(root, file).split(sep).join("/");
+        exact.add(stored);
+        const matches = variants.get(key(stored)) ?? [];
+        matches.push(stored);
+        variants.set(key(stored), matches);
+      }
+      return { exact, variants };
+    });
+    const { exact, variants } = await index;
+    if (exact.has(requested)) return requested;
+    const matches = variants.get(key(requested)) ?? [];
+    if (matches.length > 1)
+      throw new Error(
+        `Ambiguous asset filename ${JSON.stringify(path)}: ${matches.map((name) => JSON.stringify(name)).join(", ")}`,
+      );
+    return matches[0] ?? requested;
+  };
+}
+
 // Resolve existing ancestors too, so a symlink cannot hide a nested output.
 async function destinationRealPath(path) {
   try {

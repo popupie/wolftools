@@ -29,7 +29,10 @@ import {
   convertWebTextAssets,
   resolveWebTextOptions,
 } from "./browser/text.mjs";
-import { reviseExportAssets } from "./browser/asset-revisions.mjs";
+import {
+  repairExportAssetPaths,
+  reviseExportAssets,
+} from "./browser/asset-revisions.mjs";
 import { requestedFontUpdates } from "./browser/font-downloads.mjs";
 import {
   LEGACY_BROWSER_WODITOR_VERSION,
@@ -424,6 +427,7 @@ const migrations = [
   { version: "2026.12.09.1", prepare: lazyDirectoryUpdates },
   { version: "2026.12.10", prepare: lazyDirectoryUpdates },
   { version: "2026.12.10.1", prepare: lazyDirectoryUpdates },
+  { version: "2026.12.10.2", prepare: lazyDirectoryUpdates },
 ];
 
 async function applyUpdates(outputDir, updates) {
@@ -576,6 +580,12 @@ async function migrateExportFiles(
     (legacy && compareExportVersions(previousVersion, "2026.11.17.2") < 0);
 
   const updates = new Map();
+  if (metadata.data?.delivery === "files")
+    await repairExportAssetPaths(
+      usesSharedAssets(metadata) ? dirname(outputDir) : outputDir,
+      outputDir,
+      updates,
+    );
   const context = {
     workDir,
     runtimeVersion,

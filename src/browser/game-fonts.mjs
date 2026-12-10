@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { unpackArchive } from "../unpack.mjs";
+import { createAssetPathResolver } from "../files.mjs";
 
 const signature = Buffer.from([0, 0x57, 0, 0, 0x4f, 0x4c, 0, 0x46, 0x4d]);
 const slots = ["main", "subfont 1", "subfont 2", "subfont 3"];
@@ -181,6 +182,7 @@ export async function checkGameFonts({
       if (path) registered.set(fontKey(line.slice(at + 1)), path);
     }
     const available = new Map();
+    const resolveFile = createAssetPathResolver(outputDir);
     async function availableFile(path) {
       if (!available.has(path)) {
         const update = pending.get(path);
@@ -188,7 +190,7 @@ export async function checkGameFonts({
           ? await isFile(update.sourcePath)
           : update !== undefined
             ? update.length > 0
-            : await isFile(join(outputDir, path));
+            : await isFile(join(outputDir, await resolveFile(path)));
         available.set(path, exists);
       }
       return available.get(path);
